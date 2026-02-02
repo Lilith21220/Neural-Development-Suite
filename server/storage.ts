@@ -1,38 +1,77 @@
-import { type User, type InsertUser } from "@shared/schema";
-import { randomUUID } from "crypto";
-
-// modify the interface with any CRUD methods
-// you might need
+import { db } from "./db";
+import {
+  trainingData, integrations, models,
+  type TrainingData, type InsertTrainingData,
+  type Integration, type InsertIntegration,
+  type Model, type InsertModel
+} from "@shared/schema";
+import { eq, desc } from "drizzle-orm";
 
 export interface IStorage {
-  getUser(id: string): Promise<User | undefined>;
-  getUserByUsername(username: string): Promise<User | undefined>;
-  createUser(user: InsertUser): Promise<User>;
+  // Training Data
+  getTrainingData(): Promise<TrainingData[]>;
+  createTrainingData(data: InsertTrainingData): Promise<TrainingData>;
+  deleteTrainingData(id: number): Promise<void>;
+
+  // Integrations
+  getIntegrations(): Promise<Integration[]>;
+  getIntegration(id: number): Promise<Integration | undefined>;
+  createIntegration(data: InsertIntegration): Promise<Integration>;
+  deleteIntegration(id: number): Promise<void>;
+
+  // Models
+  getLatestModel(): Promise<Model | undefined>;
+  saveModel(data: InsertModel): Promise<Model>;
 }
 
-export class MemStorage implements IStorage {
-  private users: Map<string, User>;
-
-  constructor() {
-    this.users = new Map();
+export class DatabaseStorage implements IStorage {
+  // Training Data
+  async getTrainingData(): Promise<TrainingData[]> {
+    return await db.select().from(trainingData);
   }
 
-  async getUser(id: string): Promise<User | undefined> {
-    return this.users.get(id);
+  async createTrainingData(data: InsertTrainingData): Promise<TrainingData> {
+    const [newItem] = await db.insert(trainingData).values(data).returning();
+    return newItem;
   }
 
-  async getUserByUsername(username: string): Promise<User | undefined> {
-    return Array.from(this.users.values()).find(
-      (user) => user.username === username,
-    );
+  async deleteTrainingData(id: number): Promise<void> {
+    await db.delete(trainingData).where(eq(trainingData.id, id));
   }
 
-  async createUser(insertUser: InsertUser): Promise<User> {
-    const id = randomUUID();
-    const user: User = { ...insertUser, id };
-    this.users.set(id, user);
-    return user;
+  // Integrations
+  async getIntegrations(): Promise<Integration[]> {
+    return await db.select().from(integrations);
+  }
+
+  async getIntegration(id: number): Promise<Integration | undefined> {
+    const [item] = await db.select().from(integrations).where(eq(integrations.id, id));
+    return item;
+  }
+
+  async createIntegration(data: InsertIntegration): Promise<Integration> {
+    const [newItem] = await db.insert(integrations).values(data).returning();
+    return newItem;
+  }
+
+  async deleteIntegration(id: number): Promise<void> {
+    await db.delete(integrations).where(eq(integrations.id, id));
+  }
+
+  // Models
+  async getLatestModel(): Promise<Model | undefined> {
+    const [model] = await db
+      .select()
+      .from(models)
+      .orderBy(desc(models.createdAt))
+      .limit(1);
+    return model;
+  }
+
+  async saveModel(data: InsertModel): Promise<Model> {
+    const [model] = await db.insert(models).values(data).returning();
+    return model;
   }
 }
 
-export const storage = new MemStorage();
+export const storage = new DatabaseStorage();
