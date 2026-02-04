@@ -8,6 +8,10 @@ import memoize from "memoizee";
 import connectPg from "connect-pg-simple";
 import { authStorage } from "./storage";
 
+/* -------------------------------------------------------------------------- */
+/*                               OIDC CONFIG                                   */
+/* -------------------------------------------------------------------------- */
+
 const getOidcConfig = memoize(
   async () => {
     return await client.discovery(
@@ -18,8 +22,13 @@ const getOidcConfig = memoize(
   { maxAge: 3600 * 1000 }
 );
 
+/* -------------------------------------------------------------------------- */
+/*                               SESSION SETUP                                 */
+/* -------------------------------------------------------------------------- */
+
 export function getSession() {
   const sessionTtl = 7 * 24 * 60 * 60 * 1000; // 1 week
+
   const pgStore = connectPg(session);
   const sessionStore = new pgStore({
     conString: process.env.DATABASE_URL,
@@ -27,6 +36,7 @@ export function getSession() {
     ttl: sessionTtl,
     tableName: "sessions",
   });
+
   return session({
     secret: process.env.SESSION_SECRET!,
     store: sessionStore,
@@ -40,25 +50,46 @@ export function getSession() {
   });
 }
 
+/* -------------------------------------------------------------------------- */
+/*                            SESSION USER UPDATE                              */
+/* -------------------------------------------------------------------------- */
+
 function updateUserSession(
   user: any,
   tokens: client.TokenEndpointResponse & client.TokenEndpointResponseHelpers
 ) {
-  user.claims = tokens.claims();
+  const claims = typeof tokens.claims === "function" ? tokens.claims() : {};
+
+  user.claims = claims;
   user.access_token = tokens.access_token;
   user.refresh_token = tokens.refresh_token;
-  user.expires_at = user.claims?.exp;
+  user.expires_at = claims?.exp;
 }
 
-async function upsertUser(claims: any) {
-  await authStorage.upsertUser({
-    id: claims["sub"],
-    email: claims["email"],
-    firstName: claims["first_name"],
-    lastName: claims["last_name"],
-    profileImageUrl: claims["profile_image_url"],
+/* -------------------------------------------------------------------------- */
+/*                             USER UPSERT (DB)                                */
+/* -------------------------------------------------------------------------- */
+
+async function upsertUser(userData: {
+  id?: string;
+  email?: string;
+  firstName?: string;
+  lastName?: string;
+  profileImageUrl?: string;
+}) {
+  // authStorage.upsertUser ОБЯЗАН возвращать пользователя
+  return await authStorage.upsertUser({
+    id: userData.id,
+    email: userData.email,
+    firstName: userData.firstName,
+    lastName: userData.lastName,
+    profileImageUrl: userData.profileImageUrl,
   });
 }
+
+/* -------------------------------------------------------------------------- */
+/*                                 AUTH SETUP                                  */
+/* -------------------------------------------------------------------------- */
 
 export async function setupAuth(app: Express) {
   app.set("trust proxy", 1);
@@ -68,22 +99,50 @@ export async function setupAuth(app: Express) {
 
   const config = await getOidcConfig();
 
+  /* ------------------------------ VERIFY LOGIC ----------------------------- */
+
   const verify: VerifyFunction = async (
     tokens: client.TokenEndpointResponse & client.TokenEndpointResponseHelpers,
     verified: passport.AuthenticateCallback
   ) => {
-    const user = {};
-    updateUserSession(user, tokens);
-    await upsertUser(tokens.claims());
-    verified(null, user);
+    try {
+      const claims =
+        typeof tokens.claims === "function"
+          ? tokens.claims()
+          : (tokens as any).id_token_payload || {};
+
+      const userData = {
+        id: claims.sub ?? undefined,
+        email: claims.email ?? claims.preferred_username ?? undefined,
+        firstName: claims.given_name ?? undefined,
+        lastName: claims.family_name ?? undefined,
+        profileImageUrl: claims.picture ?? undefined,
+      };
+
+      const savedUser = await upsertUser(userData);
+
+      const sessionUser = {
+        id: savedUser?.id ?? userData.id,
+        email: savedUser?.email ?? userData.email,
+        firstName: savedUser?.firstName ?? userData.firstName,
+      };
+
+      updateUserSession(sessionUser, tokens);
+
+      verified(null, sessionUser);
+    } catch (err) {
+      console.error("Error in OIDC verify:", err);
+      verified(err as Error);
+    }
   };
 
-  // Keep track of registered strategies
+  /* -------------------------- STRATEGY MANAGEMENT -------------------------- */
+
   const registeredStrategies = new Set<string>();
 
-  // Helper function to ensure strategy exists for a domain
   const ensureStrategy = (domain: string) => {
     const strategyName = `replitauth:${domain}`;
+
     if (!registeredStrategies.has(strategyName)) {
       const strategy = new Strategy(
         {
@@ -94,16 +153,22 @@ export async function setupAuth(app: Express) {
         },
         verify
       );
+
       passport.use(strategy);
       registeredStrategies.add(strategyName);
     }
   };
 
+  /* --------------------------- PASSPORT SESSION ---------------------------- */
+
   passport.serializeUser((user: Express.User, cb) => cb(null, user));
   passport.deserializeUser((user: Express.User, cb) => cb(null, user));
 
+  /* -------------------------------- ROUTES -------------------------------- */
+
   app.get("/api/login", (req, res, next) => {
     ensureStrategy(req.hostname);
+
     passport.authenticate(`replitauth:${req.hostname}`, {
       prompt: "login consent",
       scope: ["openid", "email", "profile", "offline_access"],
@@ -112,6 +177,7 @@ export async function setupAuth(app: Express) {
 
   app.get("/api/callback", (req, res, next) => {
     ensureStrategy(req.hostname);
+
     passport.authenticate(`replitauth:${req.hostname}`, {
       successReturnToOrRedirect: "/",
       failureRedirect: "/api/login",
@@ -121,19 +187,25 @@ export async function setupAuth(app: Express) {
   app.get("/api/logout", (req, res) => {
     req.logout(() => {
       res.redirect(
-        client.buildEndSessionUrl(config, {
-          client_id: process.env.REPL_ID!,
-          post_logout_redirect_uri: `${req.protocol}://${req.hostname}`,
-        }).href
+        client
+          .buildEndSessionUrl(config, {
+            client_id: process.env.REPL_ID!,
+            post_logout_redirect_uri: `${req.protocol}://${req.hostname}`,
+          })
+          .href
       );
     });
   });
 }
 
+/* -------------------------------------------------------------------------- */
+/*                           AUTH MIDDLEWARE                                   */
+/* -------------------------------------------------------------------------- */
+
 export const isAuthenticated: RequestHandler = async (req, res, next) => {
   const user = req.user as any;
 
-  if (!req.isAuthenticated() || !user.expires_at) {
+  if (!req.isAuthenticated() || !user?.expires_at) {
     return res.status(401).json({ message: "Unauthorized" });
   }
 
@@ -142,19 +214,20 @@ export const isAuthenticated: RequestHandler = async (req, res, next) => {
     return next();
   }
 
-  const refreshToken = user.refresh_token;
-  if (!refreshToken) {
-    res.status(401).json({ message: "Unauthorized" });
-    return;
+  if (!user.refresh_token) {
+    return res.status(401).json({ message: "Unauthorized" });
   }
 
   try {
     const config = await getOidcConfig();
-    const tokenResponse = await client.refreshTokenGrant(config, refreshToken);
+    const tokenResponse = await client.refreshTokenGrant(
+      config,
+      user.refresh_token
+    );
+
     updateUserSession(user, tokenResponse);
     return next();
-  } catch (error) {
-    res.status(401).json({ message: "Unauthorized" });
-    return;
+  } catch (err) {
+    return res.status(401).json({ message: "Unauthorized" });
   }
 };
